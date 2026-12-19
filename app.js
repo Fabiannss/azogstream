@@ -619,40 +619,137 @@ function handlePeerDisconnect(peerId) {
 // =========================================================
 // CAPTURA DE JOGO / TELA EM ALTA QUALIDADE (60 FPS + ÁUDIO)
 // =========================================================
+/**
+ * Pede a captura ao navegador. Se ele recusar as exigências de resolução/FPS/áudio
+ * (acontece com alguns monitores, placas e versões do navegador), tenta de novo com
+ * pedidos mais simples antes de desistir, em vez de falhar à toa.
+ */
+async function requestDisplayStream(resValue, fpsValue) {
+  const video = { frameRate: { ideal: fpsValue, max: fpsValue }, cursor: 'always' };
+  if (resValue !== 'native') {
+    const height = parseInt(resValue, 10);
+    const width = Math.round((height * 16) / 9);
+    video.width = { ideal: width, max: width };
+    video.height = { ideal: height, max: height };
+  }
+
+  const gameAudio = {
+    // Sem filtros de voz: o áudio do jogo sai puro e estéreo
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+    channelCount: 2,
+    sampleRate: 48000
+  };
+
+  const attempts = [
+    { video, audio: gameAudio, systemAudio: 'include' },
+    { video: { frameRate: { ideal: fpsValue }, cursor: 'always' }, audio: true, systemAudio: 'include' },
+    { video: true, audio: true },
+    { video: true, audio: false }
+  ];
+
+  let lastErr;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getDisplayMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      // Só repete quando o problema são as exigências; cancelar o seletor ou negar permissão para na hora
+      if (!['OverconstrainedError', 'TypeError', 'NotSupportedError', 'AbortError'].includes(err.name)) break;
+    }
+  }
+  throw lastErr;
+}
+
+function explainCaptureError(err) {
+  const msg = String((err && err.message) || '');
+  switch (err && err.name) {
+    case 'NotAllowedError':
+      if (/system|sistema/i.test(msg)) {
+        return 'O sistema bloqueou a captura de tela. No Mac: Ajustes > Privacidade > Gravação de Tela, ative o navegador e reabra-o.';
+      }
+      if (/gesture/i.test(msg)) return 'Clique em Transmitir de novo para liberar a captura.';
+      return null; // você cancelou a janela de escolha: não precisa de aviso
+    case 'NotFoundError':
+      return 'Não encontrei nenhuma tela ou janela para compartilhar.';
+    case 'NotReadableError':
+      return 'Não consegui ler a tela. Feche outros programas de captura (OBS, Discord) e ative a aceleração de hardware nas configurações do navegador.';
+    case 'NotSupportedError':
+    case 'TypeError':
+      return 'Este navegador não consegue capturar a tela com essas opções. Use o Chrome ou o Edge atualizados.';
+    default:
+      return 'Não foi possível iniciar a captura de tela. Tente de novo ou use outra opção de transmissão.';
+  }
+}
+
+/**
+ * Jogo em tela cheia exclusiva costuma sair como imagem preta quando se compartilha só a janela.
+ * Olha alguns quadros logo depois de começar e avisa o que fazer.
+ */
+function warnIfCaptureIsBlack(stream) {
+  const track = stream.getVideoTracks()[0];
+  if (!track) return;
+  const surface = (track.getSettings && track.getSettings().displaySurface) || '';
+  const probe = document.createElement('video');
+  probe.muted = true;
+  probe.playsInline = true;
+  probe.srcObject = stream;
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 18;
+  const g = canvas.getContext('2d', { willReadFrequently: true });
+  let tries = 0;
+
+  const finish = () => {
+    probe.pause();
+    probe.srcObject = null;
+  };
+  const check = () => {
+    if (state.localScreenStream !== stream) return finish();
+    tries += 1;
+    let bright = 0;
+    try {
+      g.drawImage(probe, 0, 0, canvas.width, canvas.height);
+      const px = g.getImageData(0, 0, canvas.width, canvas.height).data;
+      for (let i = 0; i < px.length; i += 4) bright = Math.max(bright, px[i], px[i + 1], px[i + 2]);
+    } catch (_) {
+      return finish();
+    }
+    if (bright > 12) return finish(); // tem imagem
+    if (tries < 4) return setTimeout(check, 1200);
+    finish();
+    showToast(
+      surface === 'window'
+        ? 'A imagem do jogo está preta. No Dota 2 use "Janela sem bordas" nas opções de vídeo, ou compartilhe a Tela inteira.'
+        : 'A imagem está preta. Confira se o jogo está no monitor compartilhado e se a aceleração de hardware do navegador está ligada.'
+    );
+  };
+  probe.play().then(() => setTimeout(check, 1500)).catch(finish);
+}
+
 async function startScreenShare() {
+  if (state.localScreenStream) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    showToast('Este navegador não permite transmitir a tela. Use o Chrome ou o Edge no computador.');
+    return;
+  }
+
   const resValue = dom.selectResolution.value;
   const fpsValue = parseInt(dom.selectFps.value, 10) || 60;
   const contentHint = dom.selectContentHint.value; // 'motion' para jogos 60fps, 'detail' para nitidez
 
-  const videoConstraints = {
-    frameRate: { ideal: fpsValue, max: fpsValue },
-    cursor: 'always'
-  };
-
-  if (resValue !== 'native') {
-    const height = parseInt(resValue, 10);
-    const width = Math.round((height * 16) / 9);
-    videoConstraints.width = { ideal: width, max: width };
-    videoConstraints.height = { ideal: height, max: height };
-  }
-
   try {
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: videoConstraints,
-      audio: {
-        // Desativa filtros de voz humana para que o áudio do jogo saia puro, estéreo e com graves/agudos fieis
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-        channelCount: 2,
-        sampleRate: 48000
-      },
-      systemAudio: 'include'
-    });
+    const stream = await requestDisplayStream(resValue, fpsValue);
 
     // Configura dica de codificação na faixa de vídeo (prioriza 60 FPS constantes em jogos)
     const videoTrack = stream.getVideoTracks()[0];
-    if (videoTrack && 'contentHint' in videoTrack) {
+    if (!videoTrack) {
+      stream.getTracks().forEach((t) => t.stop());
+      showToast('A captura veio sem vídeo. Escolha uma tela ou janela na lista.');
+      return;
+    }
+    if ('contentHint' in videoTrack) {
       videoTrack.contentHint = contentHint === 'detail' ? 'detail' : 'motion';
     }
 
@@ -673,17 +770,21 @@ async function startScreenShare() {
 
     updateStreamControlsUI(true);
     broadcastMyState();
+
+    const surface = (videoTrack.getSettings && videoTrack.getSettings().displaySurface) || '';
     const hasAudio = stream.getAudioTracks().length > 0;
-    showToast(
-      hasAudio
-        ? `Transmitindo em ${fpsValue} FPS com Áudio do Jogo!`
-        : `Transmitindo em ${fpsValue} FPS (Sem áudio marcado na janela)`
-    );
-  } catch (err) {
-    if (err.name !== 'NotAllowedError') {
-      console.error('Erro ao capturar tela:', err);
-      showToast('Não foi possível iniciar a captura de tela.');
+    if (hasAudio) {
+      showToast(`Transmitindo em ${fpsValue} FPS com áudio do jogo!`);
+    } else if (surface === 'window') {
+      showToast('Transmitindo sem áudio. Para enviar o som do jogo, compartilhe a Tela inteira e marque "Compartilhar áudio do sistema".');
+    } else {
+      showToast(`Transmitindo em ${fpsValue} FPS (sem áudio: marque "Compartilhar áudio do sistema" na janela de escolha)`);
     }
+    warnIfCaptureIsBlack(stream);
+  } catch (err) {
+    console.error('Erro ao capturar tela:', err);
+    const friendly = explainCaptureError(err);
+    if (friendly) showToast(friendly);
   }
 }
 
